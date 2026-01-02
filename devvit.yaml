@@ -1,0 +1,26 @@
+name: ai-veyra
+version: 0.1.0
+
+runtime:
+  capabilities:
+    redditAPI: {}       # Enables reading, posting, and interacting with subreddits
+    redis: {}           # Required for the VeyraCore memory and rate-limiting
+    http: true          # Enables fetching from Gemini/Google AI Studio
+
+triggers:
+  - event: AppInstall   # Useful for initializing settings or welcome messages
+  - event: CommentCreate # Primary trigger for conversational intelligence
+  - event: PostCreate    # Allows Veyra to react to new discussion threads
+
+scheduler:
+  jobs:
+    - name: veyra_synthesis_job
+      cron: '*/12 * * * *'  # Runs every 12 minutes to process deeper connections
+
+settings:
+  - type: string
+    name: gemini_api_key
+    label: "Gemini API Key (Google AI Studio)"
+    helpText: "Enter your API key from Google AI Studio to enable LLM bridging."
+    isSecret: true
+    scope: App

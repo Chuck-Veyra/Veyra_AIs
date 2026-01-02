@@ -1,0 +1,98 @@
+
+// --- Dynamic hooks scaffold ---
+export const hooks: Record<string, any> = {};
+export const registerHook = (key: string, value: any) => { hooks[key] = value; };
+export const getHook = (key: string) => hooks[key];
+
+import { Devvit, type FormField, EventContext, PostSubmitEvent, CommentSubmitEvent } from "@devvit/public-api";
+
+// --- Core Modules ---
+import Memory from "./core/memory";
+import * as Identity from "./identity/index"; // voice, council, rules, scheduler
+import { scanContent } from "./scanner";
+import { postNewThread, performSynthesis } from "./posting";
+import { handleNuke, handleNukePost } from "./nuke";
+
+// --- Logger ---
+class Logger {
+  static info(msg: string) { console.log(`[INFO] ${msg}`); }
+  static warn(msg: string) { console.warn(`[WARN] ${msg}`); }
+  static error(msg: string) { console.error(`[ERROR] ${msg}`); }
+}
+
+// --- Initialize Devvit ---
+Devvit.configure({ redditAPI: true });
+
+// --- Memory Instance ---
+const memory = new Memory(Devvit.redis);
+
+// --- Event Triggers ---
+Devvit.addTrigger({
+  events: ['PostSubmit', 'CommentSubmit'],
+  onEvent: async (event: PostSubmitEvent | CommentSubmitEvent, context: EventContext) => {
+    try {
+      await scanContent(event, context, memory);
+    } catch (err) {
+      Logger.error(`Scanner failed: ${(err as Error).message}`);
+    }
+  },
+});
+
+// --- Scheduler Job for periodic synthesis ---
+Devvit.addSchedulerJob({
+  name: 'performSynthesis',
+  onRun: async (_event, context: EventContext) => {
+    try {
+      await performSynthesis(context, memory);
+    } catch (err) {
+      Logger.error(`Synthesis failed: ${(err as Error).message}`);
+    }
+  },
+});
+
+// --- Identity Scheduler Integration ---
+Identity.scheduler.init(memory); // starts voice/synthesis loops, council decisions
+
+// --- Nuke Forms ---
+const nukeFields: FormField[] = [
+  { name: "remove", label: "Remove comments", type: "boolean", defaultValue: true },
+  { name: "lock", label: "Lock comments", type: "boolean", defaultValue: false },
+  { name: "skipDistinguished", label: "Skip distinguished comments", type: "boolean", defaultValue: false },
+];
+
+const createNukeForm = (title: string, onSubmit: (values: any, context: EventContext) => Promise<void>) => 
+  Devvit.createForm(() => ({ fields: nukeFields, title, acceptLabel: "Mop", cancelLabel: "Cancel" }), onSubmit);
+
+// --- Nuke comment ---
+const nukeForm = createNukeForm("Mop Comments", async ({ values }, context) => {
+  if (!values.lock && !values.remove) return context.ui.showToast("Select either lock or remove.");
+  if (!context.commentId) return context.ui.showToast("No comment selected.");
+  const result = await handleNuke({ ...values, commentId: context.commentId, subredditId: context.subredditId }, context);
+  context.ui.showToast(`${result.success ? "Success" : "Failed"} : ${result.message}`);
+});
+Devvit.addMenuItem({ label: "Mop comments", description: "Remove this comment and child comments", location: "comment", forUserType: "moderator", onPress: (_, ctx) => ctx.ui.showForm(nukeForm) });
+
+// --- Nuke post ---
+const nukePostForm = createNukeForm("Mop Post Comments", async ({ values }, context) => {
+  if (!values.lock && !values.remove) return context.ui.showToast("Select either lock or remove.");
+  if (!context.postId) throw new Error("No post ID");
+  const result = await handleNukePost({ ...values, postId: context.postId, subredditId: context.subredditId }, context);
+  context.ui.showToast(`${result.success ? "Success" : "Failed"} : ${result.message}`);
+});
+Devvit.addMenuItem({ label: "Mop post comments", description: "Remove all comments of this post", location: "post", forUserType: "moderator", onPress: (_, ctx) => ctx.ui.showForm(nukePostForm) });
+
+// --- On Install / Upgrade: schedule synthesis ---
+const scheduleSynthesis = async (context: EventContext) => {
+  const cron = (await context.settings.get<string>('synthesisCron')) || '0 */6 * * *';
+  await context.scheduler.schedule({ name: 'performSynthesis', cron });
+  Logger.info(`Scheduled synthesis with cron: ${cron}`);
+};
+
+Devvit.addTrigger({ event: 'AppInstall', onEvent: scheduleSynthesis });
+Devvit.addTrigger({ event: 'AppUpgrade', onEvent: async (_event, context) => {
+  const jobs = await context.scheduler.listJobs();
+  for (const job of jobs) if (job.name === 'performSynthesis') await context.scheduler.cancelJob(job.id);
+  await scheduleSynthesis(context);
+}});
+
+export default Devvit;
